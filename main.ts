@@ -1,68 +1,73 @@
-// Reverse the lines of a text file, byte for byte.
-//
-// Only the LF byte (0x0A) separates lines. Every other byte -- CR,
-// tab, NUL, a UTF-8 BOM, multibyte sequences -- is line content and
-// passes through untouched, so working on the raw Buffer instead of
-// a decoded string keeps the output exact for any input bytes.
-//
-// Line semantics: a trailing LF terminates the last line instead of
-// starting an extra empty one, so "a\nb" and "a\nb\n" are both the
-// two lines "a", "b" and both print "b\na\n". Empty input prints
-// nothing; any other output ends with exactly one final LF, and
-// empty lines in the middle or at the end stay empty lines.
-const fs = require("fs");
+'use strict';
 
-function reversed(data) {
-  const size = data.length;
-  if (size === 0) return data;
+// Reverse the lines of a UTF-8 text file, writing the result to stdout.
+//
+// The file is handled as raw bytes, never decoded to a string: line
+// boundaries are the byte 0x0A, every other byte (including a carriage
+// return that belongs to a line's content, and every byte of a multi-byte
+// UTF-8 sequence) is copied through untouched. That makes the output an
+// exact byte-for-byte reversal of the input's lines.
+//
+// Cost is linear with small constants: one native memchr-style scan
+// (Buffer.indexOf) to record line starts, one preallocated output buffer
+// of exactly the final size, and one native copy per line into it. There
+// is no per-line string allocation and no repeated concatenation, so the
+// 64 MiB / 1,000,000-line ceiling is handled in a single pass.
 
-  // Record where each line starts. Buffer.indexOf scans in native
-  // code, so finding up to a million line starts stays cheap. A
-  // start is only recorded when at least one byte follows the LF,
-  // which is what keeps a final LF from inventing an empty line.
+const fs = require('node:fs');
+
+function main() {
+  const path = process.argv[2];
+  if (path === undefined) {
+    process.stderr.write('usage: node main.js <input-file>\n');
+    process.exitCode = 1;
+    return;
+  }
+
+  const buf = fs.readFileSync(path);
+  const len = buf.length;
+  if (len === 0) return; // Empty input produces empty output.
+
+  // Record the start offset of every line. A newline at the very end of
+  // the file terminates the last line; it does not begin an extra empty
+  // line, so a start is only recorded when a byte follows the newline.
   const starts = [0];
-  let at = data.indexOf(0x0a);
-  while (at !== -1 && at + 1 < size) {
-    starts.push(at + 1);
-    at = data.indexOf(0x0a, at + 1);
+  let nl = buf.indexOf(0x0a, 0);
+  while (nl !== -1) {
+    if (nl + 1 < len) starts.push(nl + 1);
+    nl = buf.indexOf(0x0a, nl + 1);
   }
 
-  const endsWithLf = data[size - 1] === 0x0a;
-  if (starts.length === 1) {
-    // A single line reverses to itself; only the final LF may be
-    // missing, so skip the copy loop entirely.
-    return endsWithLf ? data : Buffer.concat([data, Buffer.from([0x0a])]);
-  }
+  // Output size is known exactly: the same line bytes, one newline after
+  // each line. That equals the input size when the input already ends in
+  // a newline, and one byte more when the final line is unterminated.
+  const endsWithNewline = buf[len - 1] === 0x0a;
+  const out = Buffer.allocUnsafe(len + (endsWithNewline ? 0 : 1));
 
-  // The output holds the same bytes as the input, plus one LF when
-  // the input did not end with one. Allocate it once, then copy the
-  // lines in back-to-front with memcpy-speed Buffer.copy calls.
-  const out = Buffer.alloc(size + (endsWithLf ? 0 : 1));
-  const tailEnd = endsWithLf ? size - 1 : size;
   let pos = 0;
   for (let i = starts.length - 1; i >= 0; i--) {
-    const stop = i + 1 < starts.length ? starts[i + 1] - 1 : tailEnd;
-    pos += data.copy(out, pos, starts[i], stop);
-    out[pos] = 0x0a;
-    pos += 1;
+    const start = starts[i];
+    // A line ends just before its terminating newline: the next line's
+    // start minus one, or (for the last line) EOF, minus the final
+    // newline when present.
+    const end =
+      i + 1 < starts.length
+        ? starts[i + 1] - 1
+        : endsWithNewline
+          ? len - 1
+          : len;
+    if (end > start) pos += buf.copy(out, pos, start, end);
+    out[pos++] = 0x0a;
   }
-  return out;
+
+  // Write synchronously and loop over partial writes: a single async
+  // stdout.write of tens of megabytes can be cut short if the process
+  // exits before the pipe drains, and writeSync itself may accept only
+  // part of the buffer per call.
+  let written = 0;
+  while (written < pos) {
+    written += fs.writeSync(1, out, written, pos - written);
+  }
 }
 
-const inputPath = process.argv[2];
-if (inputPath) {
-  process.stdout.write(reversed(fs.readFileSync(inputPath)));
-} else if (fs.existsSync("/input")) {
-  // Harness fallback: no argument means the case file sits in /input
-  // and the answer belongs in /output under the matching name.
-  const names = fs.readdirSync("/input");
-  const picked = names.find((name) => name.endsWith(".in")) || names[0];
-  if (picked) {
-    const answer = reversed(fs.readFileSync("/input/" + picked));
-    fs.mkdirSync("/output", { recursive: true });
-    const target = picked.endsWith(".in")
-      ? picked.slice(0, -3) + ".out"
-      : picked + ".out";
-    fs.writeFileSync("/output/" + target, answer);
-  }
-}
+main();
